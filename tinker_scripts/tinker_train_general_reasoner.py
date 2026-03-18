@@ -11,9 +11,10 @@ Key differences from the original tinker_train_general_reasoner.py:
     - KL penalty, post-KL metrics
     - Evaluators and logtree HTML logging
 - Replaced raw tinker sampling with the Env / EnvGroupBuilder / RLDataset abstractions.
-- Batched LLM verification (GeneralVerifier) is still performed per group inside
-  EnvGroupBuilder.compute_group_rewards(), called via run_in_executor so the async
-  event loop is not blocked.
+- GeneralVerifier now uses openai.AsyncOpenAI pointed at an external vLLM server
+  (started separately with `vllm serve TIGER-Lab/general-verifier`).
+  Concurrency is bounded by max_concurrent_verification (semaphore); the server's
+  continuous batcher handles throughput, mirroring max_concurrent_scoring in verifiers_rl.
 """
 
 import asyncio
@@ -25,6 +26,7 @@ from typing import Sequence
 
 import chz
 import datasets
+import openai
 import tinker
 from tinker_cookbook import model_info, renderers
 from tinker_cookbook.completers import StopCondition
@@ -43,7 +45,6 @@ from tinker_cookbook.rl.types import (
 from tinker_cookbook.tokenizer_utils import get_tokenizer
 from tinker_cookbook.utils import logtree
 from transformers import AutoTokenizer
-from vllm import LLM, SamplingParams
 
 logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARN)
@@ -109,23 +110,47 @@ def extract_solution(solution_str: str) -> str | None:
 
 
 # ---------------------------------------------------------------------------
-# LLM-based verifier (unchanged from original, minus the class wrapper)
+# LLM-based verifier — uses openai.AsyncOpenAI against a vLLM server
 # ---------------------------------------------------------------------------
 
 class GeneralVerifier:
-    """Batch LLM verifier using TIGER-Lab/general-verifier via vLLM."""
+    """
+    Async verifier backed by an OpenAI-compatible vLLM server.
 
-    def __init__(self, model_name: str):
-        self.llm = LLM(model=model_name, gpu_memory_utilization=0.7)
+    Start the server separately:
+        vllm serve TIGER-Lab/general-verifier --port 8000
+
+    Concurrency is controlled by the optional semaphore so the caller can cap
+    in-flight requests; the server's continuous batcher handles throughput.
+    """
+
+    def __init__(
+        self,
+        model_name: str,
+        base_url: str,
+        semaphore: asyncio.Semaphore | None = None,
+    ):
+        self.client = openai.AsyncOpenAI(base_url=base_url, api_key="EMPTY")
+        self.model_name = model_name
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
-        self.sampling_params = SamplingParams(temperature=0, max_tokens=2048)
+        self.semaphore = semaphore
 
     def _truncate_response(self, response: str | None) -> str:
         if not response:
             return ""
         return self.tokenizer.decode(self.tokenizer.encode(response)[-1024:])
 
-    def verify_batch(
+    async def _verify_one(self, prompt: str) -> str:
+        async with self.semaphore if self.semaphore else asyncio.nullcontext():
+            response = await self.client.completions.create(
+                model=self.model_name,
+                prompt=prompt,
+                temperature=0,
+                max_tokens=2048,
+            )
+        return response.choices[0].text.strip()
+
+    async def verify_batch(
         self,
         questions: list[str],
         ground_truths: list[str],
@@ -135,7 +160,7 @@ class GeneralVerifier:
         ground_truths_trunc = [self._truncate_response(gt) for gt in ground_truths]
         student_answers_trunc = [self._truncate_response(sa) for sa in student_answers]
 
-        messages = [
+        prompts = [
             VERIFIER_PROMPT_TEMPLATE.format(
                 question=q,
                 ground_truth=gt,
@@ -143,8 +168,9 @@ class GeneralVerifier:
             )
             for q, gt, sa in zip(questions, ground_truths_trunc, student_answers_trunc)
         ]
-        outputs = self.llm.generate(messages, sampling_params=self.sampling_params)
-        verifier_responses = [out.outputs[0].text.strip() for out in outputs]
+        verifier_responses = await asyncio.gather(
+            *[self._verify_one(p) for p in prompts]
+        )
 
         rewards: list[float] = []
         for verifier_response, gt, sa in zip(
@@ -239,11 +265,7 @@ class GeneralReasonerGroupBuilder(EnvGroupBuilder):
         questions = [self.question] * len(trajectory_group)
         answers = [self.answer] * len(trajectory_group)
 
-        # Run blocking vLLM call in thread pool to avoid stalling the event loop.
-        loop = asyncio.get_running_loop()
-        rewards = await loop.run_in_executor(
-            None, self.verifier.verify_batch, questions, answers, responses
-        )
+        rewards = await self.verifier.verify_batch(questions, answers, responses)
 
         return [(r, {"verified": float(r > 0)}) for r in rewards]
 
@@ -294,18 +316,26 @@ class WebInstructDataset(RLDataset):
 
 @chz.chz
 class WebInstructDatasetBuilder(RLDatasetBuilder):
-    """Builds WebInstruct training dataset and initialises the LLM verifier."""
+    """Builds WebInstruct training dataset and initialises the async verifier."""
 
     batch_size: int
     model_name_for_tokenizer: str
     renderer_name: str
     group_size: int
     verifier_model: str = "TIGER-Lab/general-verifier"
+    verifier_base_url: str = "http://localhost:8000/v1"
+    max_concurrent_verification: int = -1  # -1 = unlimited
 
     async def __call__(self) -> tuple[WebInstructDataset, None]:
         tokenizer = get_tokenizer(self.model_name_for_tokenizer)
         renderer = renderers.get_renderer(self.renderer_name, tokenizer=tokenizer)
-        verifier = GeneralVerifier(self.verifier_model)
+        # asyncio.Semaphore must be created inside a running event loop.
+        semaphore = (
+            asyncio.Semaphore(self.max_concurrent_verification)
+            if self.max_concurrent_verification > 0
+            else None
+        )
+        verifier = GeneralVerifier(self.verifier_model, self.verifier_base_url, semaphore)
         return (
             WebInstructDataset(
                 batch_size=self.batch_size,
@@ -331,8 +361,10 @@ class CLIConfig:
     renderer_name: str | None = None
     load_checkpoint_path: str | None = None
 
-    # Verifier
+    # Verifier (server must be started separately: vllm serve TIGER-Lab/general-verifier)
     verifier_model: str = "TIGER-Lab/general-verifier"
+    verifier_base_url: str = "http://localhost:8000/v1"
+    max_concurrent_verification: int = -1  # -1 = unlimited; mirrors max_concurrent_scoring in verifiers_rl
 
     # Training hyperparameters
     group_size: int = 8
@@ -369,6 +401,8 @@ async def cli_main(cli_config: CLIConfig) -> None:
             renderer_name=renderer_name,
             group_size=cli_config.group_size,
             verifier_model=cli_config.verifier_model,
+            verifier_base_url=cli_config.verifier_base_url,
+            max_concurrent_verification=cli_config.max_concurrent_verification,
         ),
         model_name=cli_config.model_name,
         lora_rank=cli_config.lora_rank,

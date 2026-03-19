@@ -35,6 +35,14 @@ Known limitations vs. the original:
      client already claimed memory.  When tinker uses a remote service
      (base_url != None) this is not a concern.
 
+  3. Verifier concurrency.  vllm.LLM is not thread-safe: generate() mutates
+     internal engine state (adds requests then drains them in a loop) with no
+     locking.  Since rl/train.py runs all group rollouts concurrently via
+     asyncio.gather, and each group's compute_group_rewards() calls the
+     shared verifier, we must serialize access.  We use an asyncio.Lock +
+     asyncio.to_thread to ensure only one verify_batch() call runs at a time
+     while still not blocking the event loop for other coroutines.
+
 Original: tinker_scripts/tinker_train_general_reasoner.py
 Based on: tinker_cookbook/recipes/rl_loop.py
 Migrated to: tinker_cookbook/rl/train.py
@@ -145,6 +153,7 @@ class GeneralVerifier:
         self.llm = LLM(model=model_name, gpu_memory_utilization=0.7)
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
         self.sampling_params = SamplingParams(temperature=0, max_tokens=2048)
+        self._lock = asyncio.Lock()
 
     def _truncate_response(self, response: str | None) -> str:
         if response is None:
@@ -257,14 +266,20 @@ class GeneralReasonerGroupBuilder(EnvGroupBuilder):
         # (batch_size * group_size samples) in a single vLLM call, which is
         # substantially more efficient.  The rl/train.py framework does not expose
         # a batch-level reward hook, so we accept per-group granularity here.
+        #
+        # vllm.LLM.generate() is NOT thread-safe (no internal locking), and
+        # rl/train.py runs all groups concurrently.  The asyncio.Lock ensures
+        # only one verify_batch runs at a time; to_thread avoids blocking the
+        # event loop so other coroutines (e.g. sampling) can still progress.
         envs: list[GeneralReasonerEnv] = list(env_group)  # type: ignore[arg-type]
         questions = [env.question for env in envs]
         answers = [env.answer for env in envs]
         responses = [env.response_content or "" for env in envs]
 
-        rewards = await asyncio.to_thread(
-            self.verifier.verify_batch, questions, answers, responses
-        )
+        async with self.verifier._lock:
+            rewards = await asyncio.to_thread(
+                self.verifier.verify_batch, questions, answers, responses
+            )
 
         for env, reward in zip(envs, rewards):
             logtree.log_text(

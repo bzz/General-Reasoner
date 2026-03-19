@@ -13,6 +13,28 @@ Key changes from the original:
   - Supports async training, streaming minibatches, evaluations, KL penalties,
     and all other features from the rl/train.py framework
 
+Known limitations vs. the original:
+
+  1. Verifier batching granularity.  The original collects ALL responses across
+     the entire batch (batch_size * group_size samples) and makes a single
+     vLLM verifier call.  In this version, compute_group_rewards() is called
+     per-group inside do_group_rollout(), so the verifier is called once per
+     group with only group_size samples.  With the default config (batch_size
+     =1024, group_size=8) this means 1024 vLLM calls of 8 samples each
+     instead of 1 call of 8192 samples -- a significant efficiency regression.
+     The rl/train.py framework has no hook for batch-level reward computation
+     after all group rollouts complete; compute_group_rewards() is the only
+     extension point and it fires per-group.
+
+  2. Verifier initialization order.  The original creates the GeneralVerifier
+     (which loads the vLLM model onto the GPU) *before* the tinker training
+     client.  In rl/train.py, the training client is created first, and the
+     dataset builder (which creates the verifier) runs second.  If both share
+     a local GPU, the reversed order may cause the verifier's
+     gpu_memory_utilization=0.7 allocation to fail because the training
+     client already claimed memory.  When tinker uses a remote service
+     (base_url != None) this is not a concern.
+
 Original: tinker_scripts/tinker_train_general_reasoner.py
 Based on: tinker_cookbook/recipes/rl_loop.py
 Migrated to: tinker_cookbook/rl/train.py
@@ -230,6 +252,11 @@ class GeneralReasonerGroupBuilder(EnvGroupBuilder):
     async def compute_group_rewards(
         self, trajectory_group: list[Trajectory], env_group: Sequence[Env]
     ) -> list[tuple[float, Metrics]]:
+        # NOTE: This is called per-group (group_size samples) by do_group_rollout().
+        # The original script batched verification across the entire training batch
+        # (batch_size * group_size samples) in a single vLLM call, which is
+        # substantially more efficient.  The rl/train.py framework does not expose
+        # a batch-level reward hook, so we accept per-group granularity here.
         envs: list[GeneralReasonerEnv] = list(env_group)  # type: ignore[arg-type]
         questions = [env.question for env in envs]
         answers = [env.answer for env in envs]
@@ -309,6 +336,10 @@ class GeneralReasonerDatasetBuilder(RLDatasetBuilder):
     async def __call__(self) -> tuple[GeneralReasonerDataset, None]:
         tokenizer = get_tokenizer(self.model_name_for_tokenizer)
         renderer = renderers.get_renderer(self.renderer_name, tokenizer=tokenizer)
+        # NOTE: rl/train.py creates the training client *before* calling this
+        # builder, so the verifier's vLLM model loads after the training client.
+        # The original script loaded the verifier first.  If both compete for
+        # the same local GPU, the reversed order may cause OOM here.
         verifier = GeneralVerifier(self.verifier_model_name)
         dataset = GeneralReasonerDataset(
             batch_size=self.batch_size,
